@@ -2384,13 +2384,6 @@ int cdns_torrent_phy_configure_multilink(struct tp_data *tp_data)
 	return 0;
 }
 
-static void cdns_torrent_clk_cleanup(struct tp_data *tp_data)
-{
-	struct device *dev = tp_data->dev;
-
-	of_clk_del_provider(dev->of_node);
-}
-
 static int tp_clk_register(struct tp_data *tp_data)
 {
 	struct device *dev = tp_data->dev;
@@ -2423,10 +2416,17 @@ static int tp_clk_register(struct tp_data *tp_data)
 		return ret;
 	}
 
-	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, data);
-	if (ret) {
-		dev_err(dev, "Failed to add clock provider: %s\n", node->name);
-		return ret;
+	/*
+	 * Only register the provider on nodes that actually expose clocks (#clock-cells).
+	 * Otherwise devm_of_clk_add_hw_provider() falls back to the parent device's node,
+	 * which would shadow the parent's own clock provider (e.g. the parent WIZ node).
+	 */
+	if (of_property_present(node, "#clock-cells")) {
+		ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
+		if (ret) {
+			dev_err(dev, "Failed to add clock provider: %s\n", node->name);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -2799,7 +2799,6 @@ put_lnk_rst:
 	clk_disable_unprepare(tp_data->clk1);
 	clk_disable_unprepare(tp_data->clk);
 clk_cleanup:
-	cdns_torrent_clk_cleanup(tp_data);
 	return ret;
 }
 
@@ -2817,7 +2816,6 @@ static void cdns_torrent_phy_remove(struct platform_device *pdev)
 
 	clk_disable_unprepare(tp_data->clk1);
 	clk_disable_unprepare(tp_data->clk);
-	cdns_torrent_clk_cleanup(tp_data);
 }
 
 /* Multilink PCIe and USB Same SSC link configuration */
