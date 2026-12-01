@@ -301,11 +301,11 @@ enum cdns_torrent_phy_type {
 };
 
 enum cdns_torrent_ref_clk {
+	CLK_ANY,
 	CLK_19_2_MHZ,
 	CLK_25_MHZ,
 	CLK_100_MHZ,
 	CLK_156_25_MHZ,
-	CLK_ANY,
 };
 
 enum cdns_torrent_ssc_mode {
@@ -348,6 +348,7 @@ struct tp_link {
 	u8 num_lanes;
 	u8 max_lanes;
 	u16 bit_rate; /* in Mb/s */
+	bool rst_asserted;
 	enum cdns_torrent_ssc_mode ssc_mode;
 };
 
@@ -369,6 +370,7 @@ struct tp_data {
 
 	bool already_configured;
 	bool ref_clks_initialized;
+	bool rst_asserted;
 	u8 mask_used_lanes;
 	u8 nb_phy_on;
 
@@ -1523,49 +1525,60 @@ static int tp_phy_configure(struct phy *phy, union phy_configure_opts *opts)
 	return ret;
 }
 
-static int tp_phy_on(struct phy *phy)
+static int tp_control_phy_reset(struct tp_data *tp_data, bool assert_reset)
 {
-	struct tp_link *link = phy_get_drvdata(phy);
-	struct tp_data *tp_data = dev_get_drvdata(phy->dev.parent);
+	int ret;
+
+	if (assert_reset)
+		ret = reset_control_assert(tp_data->phy_rst);
+	else
+		ret = reset_control_deassert(tp_data->phy_rst);
+
+	if (!ret)
+		tp_data->rst_asserted = assert_reset;
+
+	return ret;
+}
+
+static int tp_control_link_reset(struct tp_link *link, bool assert_reset)
+{
+	int ret;
+
+	if (assert_reset)
+		ret = reset_control_assert(link->lnk_rst);
+	else
+		ret = reset_control_deassert(link->lnk_rst);
+
+	if (!ret)
+		link->rst_asserted = assert_reset;
+
+	return ret;
+}
+
+static int tp_start_link(const struct tp_data *tp_data, const struct tp_link *link)
+{
 	u16 val;
 	int ret;
 
-	guard(mutex)(&tp_data->lock);
-
-	if (tp_data->nb_phy_on == 0) {
-		/* Take the PHY out of reset */
-		ret = reset_control_deassert(tp_data->phy_rst);
-		if (ret)
-			return ret;
-	}
-
-	/* Take the PHY lane group out of reset */
-	ret = reset_control_deassert(link->lnk_rst);
-	if (ret)
-		goto failed;
-
-	/*
-	 * Wait for cmn_ready assertion
-	 * PHY_PMA_CMN_CTRL1[0] == 1
-	 */
+	/* Wait for cmn_ready assertion PHY_PMA_CMN_CTRL1[0] == 1 */
 	ret = read_poll_timeout(tp_reg_read, val, val & 1, 1000, PLL_LOCK_TIMEOUT, false,
 				&tp_data->reg_phy_pma_common_cdb, PHY_PMA_CMN_CTRL1);
 	if (ret < 0) {
 		dev_err(tp_data->dev, "Timeout waiting for CMN ready\n");
-		goto failed;
+		return ret;
 	}
 
 	if (tp_data->already_configured) {
 		/* Give 5ms to 10ms delay for the PIPE clock to be stable */
 		usleep_range(5000, 10000);
-		goto started;
+		return 0;
 	}
 
 	if (link->phy_type == TYPE_DP) {
 		ret = tp_dp_run(tp_data, link);
 		if (ret < 0) {
 			dev_err(tp_data->dev, "Failed to start DisplayPort link\n");
-			goto failed;
+			return ret;
 		}
 	} else if (link->phy_type == TYPE_PCIE || link->phy_type == TYPE_USB) {
 		const struct tp_reg_base *reg_base = &tp_data->reg_phy_pcs_lane_cdb[link->mlane];
@@ -1575,18 +1588,44 @@ static int tp_phy_on(struct phy *phy)
 					PHY_PCS_ISO_LINK_CTRL);
 		if (ret < 0) {
 			dev_err(tp_data->dev, "Timeout waiting for PHY status ready\n");
-			goto failed;
+			return ret;
 		}
 	}
 
-started:
+	return 0;
+}
+
+static int tp_phy_on(struct phy *phy)
+{
+	struct tp_link *link = phy_get_drvdata(phy);
+	struct tp_data *tp_data = dev_get_drvdata(phy->dev.parent);
+	int ret;
+
+	guard(mutex)(&tp_data->lock);
+
+	if (tp_data->nb_phy_on == 0) {
+		/* Take the PHY out of reset */
+		ret = tp_control_phy_reset(tp_data, false);
+		if (ret)
+			return ret;
+	}
+
+	/* Take the PHY lane group out of reset */
+	ret = tp_control_link_reset(link, false);
+	if (ret)
+		goto failed;
+
+	ret = tp_start_link(tp_data, link);
+	if (ret)
+		goto failed;
+
 	tp_data->nb_phy_on++;
 	return 0;
 
 failed:
-	reset_control_assert(link->lnk_rst);
+	tp_control_link_reset(link, true);
 	if (tp_data->nb_phy_on == 0)
-		reset_control_assert(tp_data->phy_rst);
+		tp_control_phy_reset(tp_data, true);
 
 	return ret;
 }
@@ -1599,12 +1638,12 @@ static int tp_phy_off(struct phy *phy)
 
 	guard(mutex)(&tp_data->lock);
 
-	ret = reset_control_assert(link->lnk_rst);
+	ret = tp_control_link_reset(link, true);
 	if (ret)
 		return ret;
 
 	if (tp_data->nb_phy_on == 1) {
-		ret = reset_control_assert(tp_data->phy_rst);
+		ret = tp_control_phy_reset(tp_data, true);
 		if (ret)
 			return ret;
 	}
@@ -2535,25 +2574,36 @@ disable_clk:
 	return ret;
 }
 
-static int tp_ref_clks_init(struct tp_data *tp_data)
+static int tp_ref_clks_init(struct tp_data *tp_data, bool *changed)
 {
+	enum cdns_torrent_ref_clk ref_clk_rate;
 	int ret;
 
 	if (tp_data->ref_clks_initialized)
 		return 0;
 
-	ret = tp_ref_clk_init(tp_data, tp_data->clk, "main", &tp_data->ref_clk_rate);
+	ret = tp_ref_clk_init(tp_data, tp_data->clk, "main", &ref_clk_rate);
 	if (ret)
 		return ret;
 
+	if (ref_clk_rate != tp_data->ref_clk_rate) {
+		tp_data->ref_clk_rate = ref_clk_rate;
+		*changed = true;
+	}
+
 	if (!tp_data->clk1) {
-		tp_data->ref_clk1_rate = tp_data->ref_clk_rate;
+		ref_clk_rate = tp_data->ref_clk_rate;
 	} else {
-		ret = tp_ref_clk_init(tp_data, tp_data->clk1, "PLL1", &tp_data->ref_clk1_rate);
+		ret = tp_ref_clk_init(tp_data, tp_data->clk1, "PLL1", &ref_clk_rate);
 		if (ret) {
 			clk_disable_unprepare(tp_data->clk);
 			return ret;
 		}
+	}
+
+	if (ref_clk_rate != tp_data->ref_clk1_rate) {
+		tp_data->ref_clk1_rate = ref_clk_rate;
+		*changed = true;
 	}
 
 	tp_data->ref_clks_initialized = true;
@@ -2817,18 +2867,20 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 
 	tp_data->already_configured = tp_is_already_configured(tp_data);
 	if (!tp_data->already_configured) {
-		ret = tp_ref_clks_init(tp_data);
+		bool ref_clk_changed = false;
+
+		ret = tp_ref_clks_init(tp_data, &ref_clk_changed);
 		if (ret)
 			goto cleanup;
 
 		/* First be sure that all the links and the torrent PHY are in reset */
 		for (u8 i = 0; i < tp_data->nb_links; ++i) {
-			ret = reset_control_assert(tp_data->links[i].lnk_rst);
+			ret = tp_control_link_reset(&tp_data->links[i], true);
 			if (ret)
 				goto cleanup;
 		}
 
-		ret = reset_control_assert(tp_data->phy_rst);
+		ret = tp_control_phy_reset(tp_data, true);
 		if (ret)
 			goto cleanup;
 
@@ -3044,7 +3096,7 @@ static void tp_refclk_driver_suspend(struct tp_data *tp_data)
 	refclk_driver->parent_index = tp_refclk_driver_get_parent(hw);
 }
 
-static int tp_refclk_driver_resume(struct tp_data *tp_data)
+static int tp_refclk_driver_resume(const struct tp_data *tp_data)
 {
 	struct clk_hw *hw = tp_data->clk_hw_data->hws[CDNS_TORRENT_REFCLK_DRIVER];
 	struct tp_refclk_driver *refclk_driver = tp_refclk_driver_to_clk_data(hw);
@@ -3054,52 +3106,100 @@ static int tp_refclk_driver_resume(struct tp_data *tp_data)
 
 static int tp_suspend_noirq(struct device *dev)
 {
+	int ret = 0;
 	struct tp_data *tp_data = dev_get_drvdata(dev);
-	int i;
 
 	tp_refclk_driver_suspend(tp_data);
 
-	reset_control_assert(tp_data->phy_rst);
-	reset_control_assert(tp_data->apb_rst);
-	for (i = 0; i < tp_data->nb_links; i++)
-		reset_control_assert(tp_data->links[i].lnk_rst);
-
 	tp_data->already_configured = false;
-	tp_ref_clks_uninit(tp_data);
+	if (!tp_data->nb_phy_on) {
+		tp_ref_clks_uninit(tp_data);
+		ret = reset_control_assert(tp_data->apb_rst);
+	}
 
-	return 0;
+	return ret;
 }
 
 static int tp_resume_noirq(struct device *dev)
 {
+	int ret;
+	bool ref_clk_changed = false;
 	struct tp_data *tp_data = dev_get_drvdata(dev);
-	int node = tp_data->nb_links;
-	int ret, i;
+
+	/* Enable APB unconditionally */
+	ret = reset_control_deassert(tp_data->apb_rst);
+	if (ret)
+		return ret;
 
 	ret = tp_refclk_driver_resume(tp_data);
 	if (ret)
-		return ret;
+		goto failed;
 
-	ret = tp_ref_clks_init(tp_data);
+	ret = tp_ref_clks_init(tp_data, &ref_clk_changed);
 	if (ret)
-		return ret;
+		goto failed;
 
-	/* Enable APB */
-	reset_control_deassert(tp_data->apb_rst);
+	/* Check if the torrent PHY needs to be reconfigured:
+	 *  - If the PHY are in reset, it is safer to force a re-configuration in this case,
+	 *  - If the reference clock frequency was initialized or changed,
+	 *  - If the configuration was lost.
+	 */
+	if (tp_data->rst_asserted || !tp_data->nb_phy_on || ref_clk_changed ||
+	    !tp_is_already_configured(tp_data)) {
+		/* First be sure that all the links and the torrent PHY are in reset */
+		for (u8 i = 0; i < tp_data->nb_links; ++i) {
+			ret = reset_control_assert(tp_data->links[i].lnk_rst);
+			if (ret)
+				goto failed;
+		}
 
-	ret = tp_configure_links(tp_data);
-	if (ret)
-		goto put_lnk_rst;
+		ret = reset_control_assert(tp_data->phy_rst);
+		if (ret)
+			goto failed;
+
+		/* Then configure all the registers */
+		ret = tp_configure_links(tp_data);
+		if (ret)
+			goto failed;
+
+		/* Restore resets in previous state */
+		if (!tp_data->rst_asserted) {
+			ret = reset_control_deassert(tp_data->phy_rst);
+			if (ret)
+				goto failed;
+		}
+
+		for (u8 i = 0; i < tp_data->nb_links; ++i) {
+			struct tp_link *link = &tp_data->links[i];
+
+			if (!link->rst_asserted) {
+				ret = reset_control_deassert(link->lnk_rst);
+				if (ret)
+					goto failed;
+			}
+		}
+	}
+
+	/* For each link, if it was powered on and not held in reset,
+	 * wait for the link to start up.
+	 */
+	for (u8 i = 0; i < tp_data->nb_links; ++i) {
+		const struct tp_link *link = &tp_data->links[i];
+
+		if (link->phy->power_count && !link->rst_asserted) {
+			ret = tp_start_link(tp_data, link);
+			if (ret)
+				goto failed;
+		}
+	}
 
 	return 0;
 
-put_lnk_rst:
-	for (i = 0; i < node; i++)
-		reset_control_assert(tp_data->links[i].lnk_rst);
-	reset_control_assert(tp_data->apb_rst);
+failed:
+	for (u8 i = 0; i < tp_data->nb_links; ++i)
+		tp_control_link_reset(&tp_data->links[i], true);
 
-	tp_ref_clks_uninit(tp_data);
-
+	tp_control_phy_reset(tp_data, true);
 	return ret;
 }
 
