@@ -348,7 +348,7 @@ struct tp_link {
 	u8 mlane;
 	u8 num_lanes;
 	u8 max_lanes;
-	u16 max_bit_rate; /* Maximum link bit rate to use (in Mbps) */
+	u16 bit_rate; /* in Mb/s */
 	enum cdns_torrent_ssc_mode ssc_mode;
 };
 
@@ -1239,9 +1239,11 @@ static void cdns_torrent_dp_pma_cmn_rate(struct tp_data *tp_data,
 			     XCVR_DIAG_HSCLK_DIV, hsclk_div_val);
 }
 
-static void tp_dp_update_pll_freq(struct tp_data *tp_data, struct tp_link *link,
-				  u32 bit_rate, bool ssc)
+static void tp_dp_update_pll_freq(struct tp_data *tp_data, struct tp_link *link)
 {
+	bool ssc = link->ssc_mode == INTERNAL_SSC;
+	u16 bit_rate = link->bit_rate;
+
 	/* DP Rate Change - VCO Output settings. */
 	if (tp_data->ref_clk_rate == CLK_19_2_MHZ)
 		/* PMA common configuration 19.2MHz */
@@ -1254,6 +1256,16 @@ static void tp_dp_update_pll_freq(struct tp_data *tp_data, struct tp_link *link,
 		cdns_torrent_dp_pma_cmn_vco_cfg_100mhz(tp_data, bit_rate, ssc);
 
 	cdns_torrent_dp_pma_cmn_rate(tp_data, link, bit_rate, link->max_lanes);
+}
+
+static void tp_dp_save_rate_cfg(struct tp_link *link, const struct phy_configure_opts_dp *dp)
+{
+	/* If spread spectrum clock (SSC) is external, do not enable internal SSC */
+	if (link->ssc_mode != EXTERNAL_SSC)
+		link->ssc_mode = dp->ssc ? INTERNAL_SSC : NO_SSC;
+
+	/* Save new link rate */
+	link->bit_rate = dp->link_rate;
 }
 
 /*
@@ -1296,12 +1308,9 @@ static int tp_dp_configure_rate(struct tp_data *tp_data, struct tp_link *link,
 	}
 	ndelay(200);
 
-	/* If spread spectrum clock (SSC) is external, do not enable internal SSC */
-	if (link->ssc_mode != EXTERNAL_SSC)
-		link->ssc_mode = dp->ssc ? INTERNAL_SSC : NO_SSC;
-
 	/* Reconfigure registers associated with link rate */
-	tp_dp_update_pll_freq(tp_data, link, dp->link_rate, link->ssc_mode == INTERNAL_SSC);
+	tp_dp_save_rate_cfg(link, dp);
+	tp_dp_update_pll_freq(tp_data, link);
 	return 0;
 }
 
@@ -1311,6 +1320,9 @@ static int tp_dp_verify_config(const struct tp_link *link,
 {
 	/* If changing link rate was required, verify it's supported. */
 	if (dp->set_rate) {
+		if (dp->link_rate > link->phy->attrs.max_link_rate)
+			return -EINVAL;
+
 		if (!tp_dp_is_valid_bit_rate(dp->link_rate))
 			return -EINVAL;
 	}
@@ -1539,17 +1551,22 @@ static int tp_phy_configure(struct phy *phy, union phy_configure_opts *opts)
 		run_needed = true;
 	}
 
-	/*
-	 * ignore rate configuration if the reference clock frequency is unknown
-	 * since the clock was not initialized
-	 */
-	if (opts->dp.set_rate && tp_data->ref_clks_initialized) {
-		ret = tp_dp_set_rate(tp_data, link, &opts->dp);
-		if (ret) {
-			dev_err(&phy->dev, "Set rate failed\n");
-			return ret;
+	if (opts->dp.set_rate) {
+		/*
+		 * Ignore rate configuration if the reference clock frequency is unknown
+		 * since the clock was not initialized
+		 */
+		if (tp_data->ref_clks_initialized) {
+			ret = tp_dp_set_rate(tp_data, link, &opts->dp);
+			if (ret) {
+				dev_err(&phy->dev, "Set rate failed\n");
+				return ret;
+			}
+			run_needed = true;
+		} else {
+			/* Save configuration to be able to restore it on resume */
+			tp_dp_save_rate_cfg(link, &opts->dp);
 		}
-		run_needed = true;
 	}
 
 	if (opts->dp.set_voltages)
@@ -2409,8 +2426,7 @@ static int tp_configure_links(struct tp_data *tp_data)
 		struct tp_link *link = &tp_data->links[i];
 
 		if (link->phy_type == TYPE_DP)
-			tp_dp_update_pll_freq(tp_data, link, link->max_bit_rate,
-					      link->ssc_mode == INTERNAL_SSC);
+			tp_dp_update_pll_freq(tp_data, link);
 	}
 
 	return 0;
@@ -2716,7 +2732,7 @@ static int tp_add_phy_from_of_subnode(struct tp_data *tp_data, struct device_nod
 			return -EINVAL;
 		}
 
-		link->max_bit_rate = max_bit_rate;
+		link->bit_rate = max_bit_rate;
 		gphy->attrs.bus_width = num_lanes;
 		gphy->attrs.max_link_rate = max_bit_rate;
 		gphy->attrs.mode = PHY_MODE_DP;
