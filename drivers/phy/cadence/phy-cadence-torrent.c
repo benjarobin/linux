@@ -1310,6 +1310,27 @@ static int tp_dp_verify_config(const struct tp_link *link,
 	return 0;
 }
 
+static void tp_dp_find_used_lanes(const struct tp_data *tp_data, struct tp_link *link)
+{
+	u32 mlane = link->mlane;
+	u32 used_lanes_mask;
+	u32 all_lane_mask;
+	u32 value;
+
+	all_lane_mask = ((1U << link->max_lanes) - 1) << mlane;
+	value = tp_reg_dptx_read(tp_data, PHY_RESET);
+
+	/* only keep the lanes not in reset */
+	used_lanes_mask = value & all_lane_mask;
+
+	/* only keep the lanes with Tx differential output not into electrical idle */
+	used_lanes_mask &= (~(value >> PMA_TX_ELEC_IDLE_SHIFT)) & all_lane_mask;
+
+	/* update the number of used lanes */
+	used_lanes_mask >>= mlane;
+	link->num_lanes = __ffs(~used_lanes_mask);
+}
+
 /* Configure lane count as required. */
 static void tp_dp_set_lanes(const struct tp_data *tp_data, struct tp_link *link, u32 num_lanes)
 {
@@ -1432,9 +1453,6 @@ static int tp_phy_configure(struct phy *phy, union phy_configure_opts *opts)
 	int ret;
 
 	guard(mutex)(&tp_data->lock);
-
-	if (tp_data->already_configured)
-		return 0;
 
 	if (link->phy_type != TYPE_DP)
 		return -EINVAL;
@@ -1616,6 +1634,16 @@ static const struct phy_ops cdns_torrent_phy_ops = {
 	.power_off	= tp_phy_off,
 	.owner		= THIS_MODULE,
 };
+
+static void tp_init_already_configured_links_opts(struct tp_data *tp_data)
+{
+	for (u8 i = 0; i < tp_data->nb_links; ++i) {
+		struct tp_link *link = &tp_data->links[i];
+
+		if (link->phy_type == TYPE_DP)
+			tp_dp_find_used_lanes(tp_data, link);
+	}
+}
 
 static int tp_derived_refclk_enable(struct clk_hw *hw)
 {
@@ -2750,6 +2778,8 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 		ret = tp_ref_clks_init(tp_data);
 		if (ret)
 			goto cleanup;
+	} else {
+		tp_init_already_configured_links_opts(tp_data);
 	}
 
 	ret = tp_dp_reg_base_init(pdev, tp_data);
