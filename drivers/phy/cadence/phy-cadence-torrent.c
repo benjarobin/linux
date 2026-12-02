@@ -344,6 +344,7 @@ struct tp_link {
 	struct phy *phy;
 	struct reset_control *lnk_rst;
 	enum cdns_torrent_phy_type phy_type;
+	bool already_configured;
 	u8 mlane;
 	u8 num_lanes;
 	u8 max_lanes;
@@ -367,7 +368,6 @@ struct tp_data {
 	enum cdns_torrent_ref_clk ref_clk_rate;
 	enum cdns_torrent_ref_clk ref_clk1_rate;
 
-	bool already_configured;
 	bool ref_clks_initialized;
 	u8 mask_used_lanes;
 	u8 nb_phy_on;
@@ -1344,6 +1344,27 @@ static int tp_dp_verify_config(const struct tp_link *link,
 	return 0;
 }
 
+static void tp_dp_find_used_lanes(const struct tp_data *tp_data, struct tp_link *link)
+{
+	u32 mlane = link->mlane;
+	u32 used_lanes_mask;
+	u32 all_lane_mask;
+	u32 value;
+
+	all_lane_mask = ((1U << link->max_lanes) - 1) << mlane;
+	value = tp_reg_dptx_read(tp_data, PHY_RESET);
+
+	/* only keep the lanes not in reset */
+	used_lanes_mask = value & all_lane_mask;
+
+	/* only keep the lanes with Tx differential output not into electrical idle */
+	used_lanes_mask &= (~(value >> PMA_TX_ELEC_IDLE_SHIFT)) & all_lane_mask;
+
+	/* update the number of used lanes */
+	used_lanes_mask >>= mlane;
+	link->num_lanes = __ffs(~used_lanes_mask);
+}
+
 /* Configure lane count as required. */
 static void tp_dp_set_lanes(const struct tp_data *tp_data, struct tp_link *link, u32 num_lanes)
 {
@@ -1500,9 +1521,6 @@ static int tp_phy_configure(struct phy *phy, union phy_configure_opts *opts)
 
 	guard(mutex)(&tp_data->lock);
 
-	if (tp_data->already_configured)
-		return 0;
-
 	if (link->phy_type != TYPE_DP)
 		return -EINVAL;
 
@@ -1572,17 +1590,13 @@ static int tp_phy_on(struct phy *phy)
 		goto reset_link;
 	}
 
-	if (tp_data->already_configured) {
-		/* Give 5ms to 10ms delay for the PIPE clock to be stable */
-		usleep_range(5000, 10000);
-		goto started;
-	}
-
 	if (link->phy_type == TYPE_DP) {
-		ret = tp_dp_run(tp_data, link);
-		if (ret < 0) {
-			dev_err(tp_data->dev, "Failed to start DisplayPort link\n");
-			goto reset_link;
+		if (!link->already_configured) {
+			ret = tp_dp_run(tp_data, link);
+			if (ret < 0) {
+				dev_err(tp_data->dev, "Failed to start DisplayPort link\n");
+				goto reset_link;
+			}
 		}
 	} else if (link->phy_type == TYPE_PCIE || link->phy_type == TYPE_USB) {
 		const struct tp_reg_base *reg_base = &tp_data->reg_phy_pcs_lane_cdb[link->mlane];
@@ -1594,9 +1608,13 @@ static int tp_phy_on(struct phy *phy)
 			dev_err(tp_data->dev, "Timeout waiting for PHY status ready\n");
 			goto reset_link;
 		}
+	} else if (link->already_configured) {
+		/* Give 5ms to 10ms delay for the clock to be stable */
+		usleep_range(5000, 10000);
 	}
 
-started:
+	/* After the first power on, use the normal startup path */
+	link->already_configured = false;
 	tp_data->nb_phy_on++;
 	goto done;
 
@@ -1608,6 +1626,15 @@ phy_reset:
 done:
 	mutex_unlock(&tp_data->lock);
 	return ret;
+}
+
+static bool has_already_configured_link(const struct tp_data *tp_data)
+{
+	for (u8 i = 0; i < tp_data->nb_links; ++i) {
+		if (tp_data->links[i].already_configured)
+			return true;
+	}
+	return false;
 }
 
 static int tp_phy_off(struct phy *phy)
@@ -1622,7 +1649,7 @@ static int tp_phy_off(struct phy *phy)
 	if (ret)
 		return ret;
 
-	if (tp_data->nb_phy_on == 1) {
+	if (tp_data->nb_phy_on == 1 && !has_already_configured_link(tp_data)) {
 		ret = reset_control_assert(tp_data->phy_rst);
 		if (ret)
 			return ret;
@@ -1640,11 +1667,12 @@ static int tp_phy_init(struct phy *phy)
 
 	guard(mutex)(&tp_data->lock);
 
-	if (tp_data->already_configured)
-		return 0;
-
-	if (link->phy_type == TYPE_DP)
-		ret = tp_dp_phy_init(tp_data, link);
+	if (link->phy_type == TYPE_DP) {
+		if (link->already_configured)
+			tp_dp_find_used_lanes(tp_data, link);
+		else
+			ret = tp_dp_phy_init(tp_data, link);
+	}
 
 	return ret;
 }
@@ -2734,6 +2762,7 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 	struct phy_provider *phy_provider;
 	const struct cdns_torrent_data *data;
 	struct device_node *child = NULL;
+	bool already_configured;
 	int ret;
 
 	/* Get init data for this PHY */
@@ -2801,8 +2830,8 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 	if (ret)
 		goto cleanup;
 
-	tp_data->already_configured = tp_is_already_configured(tp_data);
-	if (!tp_data->already_configured) {
+	already_configured = tp_is_already_configured(tp_data);
+	if (!already_configured) {
 		ret = tp_ref_clks_init(tp_data);
 		if (ret)
 			goto cleanup;
@@ -2822,6 +2851,10 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 		ret = tp_configure_links(tp_data);
 		if (ret)
 			goto cleanup;
+	} else {
+		dev_dbg(dev, "already configured\n");
+		for (u8 i = 0; i < tp_data->nb_links; i++)
+			tp_data->links[i].already_configured = true;
 	}
 
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
@@ -3046,12 +3079,12 @@ static int tp_suspend_noirq(struct device *dev)
 
 	reset_control_assert(tp_data->phy_rst);
 	reset_control_assert(tp_data->apb_rst);
-	for (i = 0; i < tp_data->nb_links; i++)
+	for (i = 0; i < tp_data->nb_links; i++) {
 		reset_control_assert(tp_data->links[i].lnk_rst);
+		tp_data->links[i].already_configured = false;
+	}
 
-	tp_data->already_configured = false;
 	tp_ref_clks_uninit(tp_data);
-
 	return 0;
 }
 
