@@ -21,6 +21,11 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 
+static bool tp_force_reconfigure;
+module_param_named(force_reconfigure, tp_force_reconfigure, bool, 0444);
+MODULE_PARM_DESC(force_reconfigure,
+		 "Always re-configure the Torrent PHY at probe, even if already configured.");
+
 #define DEFAULT_NUM_LANES	4
 #define MAX_NUM_LANES		8
 #define DEFAULT_MAX_BIT_RATE	8100 /* in Mbps */
@@ -5094,7 +5099,7 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 	struct phy_provider *phy_provider;
 	const struct tp_init_data *init_data;
 	struct device_node *child = NULL;
-	bool already_configured;
+	bool already_configured = false;
 	int ret;
 
 	/* Get init data for this PHY */
@@ -5169,7 +5174,13 @@ static int cdns_torrent_phy_probe(struct platform_device *pdev)
 	if (ret)
 		goto cleanup;
 
-	already_configured = tp_is_already_configured(tp_data);
+	/*
+	 * When forced, ignore a configuration left by the bootloader and always
+	 * re-configure the PHY from scratch.
+	 */
+	if (!tp_force_reconfigure)
+		already_configured = tp_is_already_configured(tp_data);
+
 	if (!already_configured) {
 		bool ref_clk_changed = false;
 
