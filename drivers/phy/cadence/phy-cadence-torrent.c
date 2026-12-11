@@ -2432,7 +2432,7 @@ static int tp_of_get_reset(struct tp_data *tp_data)
 {
 	struct device *dev = tp_data->dev;
 
-	tp_data->phy_rst = devm_reset_control_get_exclusive_by_index(dev, 0);
+	tp_data->phy_rst = devm_reset_control_get_exclusive(dev, "torrent_reset");
 	if (IS_ERR(tp_data->phy_rst)) {
 		dev_err(dev, "%s: failed to get reset\n",
 			dev->of_node->full_name);
