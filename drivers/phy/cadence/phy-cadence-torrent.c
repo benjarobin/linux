@@ -1296,8 +1296,12 @@ static int tp_dp_configure_rate(struct tp_data *tp_data, struct tp_link *link,
 	}
 	ndelay(200);
 
+	/* If spread spectrum clock (SSC) is external, do not enable internal SSC */
+	if (link->ssc_mode != EXTERNAL_SSC)
+		link->ssc_mode = dp->ssc ? INTERNAL_SSC : NO_SSC;
+
 	/* Reconfigure registers associated with link rate */
-	tp_dp_update_pll_freq(tp_data, link, dp->link_rate, dp->ssc);
+	tp_dp_update_pll_freq(tp_data, link, dp->link_rate, link->ssc_mode == INTERNAL_SSC);
 	return 0;
 }
 
@@ -2399,13 +2403,14 @@ static int tp_configure_links(struct tp_data *tp_data)
 
 	/*
 	 * PHY PMA registers configuration functions
-	 * Initialize PHY with max supported link rate, without SSC.
+	 * Initialize PHY with max supported link rate, with configured SSC from device tree.
 	 */
 	for (u8 i = 0; i < tp_data->nb_links; ++i) {
 		struct tp_link *link = &tp_data->links[i];
 
 		if (link->phy_type == TYPE_DP)
-			tp_dp_update_pll_freq(tp_data, link, link->max_bit_rate, false);
+			tp_dp_update_pll_freq(tp_data, link, link->max_bit_rate,
+					      link->ssc_mode == INTERNAL_SSC);
 	}
 
 	return 0;
